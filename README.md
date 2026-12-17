@@ -16,6 +16,7 @@ Pick one or more folders. Every folder inside them becomes a game. The launcher 
 - **Steam info, no account needed.**
   - Covers, banners, logos, trailers, screenshots, description, features, genres, developer, release date and system requirements.
   - An optional SteamGridDB key adds artwork for games that aren't on Steam.
+- **LaunchBox for everything else.** Games that aren't on Steam (Epic, Riot, other stores, consoles) are looked up in the LaunchBox Games Database, the same way LaunchBox does it: the whole database is downloaded once (about 110 MB, refreshed weekly) and searched locally. Loose Steam matches are double-checked against it too. It can be turned off in Settings → Game info.
 - **Playtime tracking.** The launcher follows the real game process, even when a game starts through a launcher that closes right away. Playtime is saved every 30 seconds.
 - **Library.**
   - "Continue playing" row.
@@ -72,6 +73,7 @@ The installer is written to `src-tauri/target/release/bundle/nsis/`.
 | `src-tauri/src/scanner.rs` | Folder scanning, title cleanup, exe detection and the junk-exe list |
 | `src-tauri/src/watcher.rs` | Watches library folders and waits for copies to finish |
 | `src-tauri/src/metadata.rs` | Steam matching, artwork downloads, SteamGridDB, accent colour |
+| `src-tauri/src/launchbox.rs` | LaunchBox Games Database download, local index and search |
 | `src-tauri/src/launcher.rs` | Launching games and tracking playtime |
 | `src-tauri/src/commands.rs` | Everything the UI can ask the backend to do |
 | `src/components/` | The UI: library grid, cards, game page, settings overlays |

@@ -48,6 +48,8 @@ pub struct Settings {
     pub torbox_auto: bool,
     /// Which TorBox items count as games in the downloads panel.
     pub torbox_filter: TorboxFilter,
+    /// Look up games that aren't on Steam in the LaunchBox Games Database.
+    pub launchbox: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -114,6 +116,7 @@ impl Default for Settings {
             torbox_folder: None,
             torbox_auto: false,
             torbox_filter: TorboxFilter::default(),
+            launchbox: true,
         }
     }
 }
@@ -193,6 +196,8 @@ impl Game {
 #[serde(rename_all = "camelCase", default)]
 pub struct GameMeta {
     pub steam_app_id: Option<u32>,
+    /// LaunchBox Games Database id, for games matched there instead of on Steam.
+    pub launchbox_id: Option<u32>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub developers: Vec<String>,

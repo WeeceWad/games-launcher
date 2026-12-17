@@ -1,4 +1,5 @@
 mod commands;
+mod launchbox;
 mod launcher;
 mod metadata;
 mod models;
@@ -121,6 +122,8 @@ pub fn run() {
             commands::reset_exe,
             commands::search_steam,
             commands::set_match,
+            commands::search_launchbox,
+            commands::set_launchbox_match,
             commands::refresh_metadata,
             commands::refresh_all_metadata,
             commands::unlink_metadata,

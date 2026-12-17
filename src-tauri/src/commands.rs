@@ -354,6 +354,33 @@ pub async fn search_steam(state: State<'_, AppState>, query: String) -> Res<Vec<
     metadata::steam_search(&http, &query).await
 }
 
+#[tauri::command]
+pub async fn search_launchbox(app: AppHandle, query: String) -> Res<Vec<crate::launchbox::LbHit>> {
+    crate::launchbox::search(&app, &query).await
+}
+
+/// Match the game to a LaunchBox Games Database entry.
+#[tauri::command]
+pub async fn set_launchbox_match(app: AppHandle, id: String, lb_id: u32) -> Res<()> {
+    unlock_for_match(&app, &id)?;
+    metadata::fetch_launchbox(&app, &id, lb_id).await
+}
+
+fn unlock_for_match(app: &AppHandle, id: &str) -> Res<()> {
+    let state = app.state::<AppState>();
+    let mut lib = state.lib.lock().unwrap();
+    let g = lib
+        .games
+        .iter_mut()
+        .find(|g| g.id == id)
+        .ok_or("Game not found.")?;
+    for field in ["title", "description", "developers", "publishers", "releaseDate", "genres"] {
+        g.unlock(field);
+    }
+    g.meta_status = MetaStatus::Pending;
+    Ok(())
+}
+
 /// Match the game to a specific Steam app, replacing its metadata (but not hand-picked art or exe).
 #[tauri::command]
 pub async fn set_match(app: AppHandle, id: String, app_id: u32) -> Res<()> {
