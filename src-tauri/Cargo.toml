@@ -1,6 +1,6 @@
 [package]
 name = "games-launcher"
-version = "0.1.0"
+version = "0.1.1"
 description = "A sleek launcher for your local game library"
 authors = []
 edition = "2024"
