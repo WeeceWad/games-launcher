@@ -88,7 +88,7 @@ const library: Library = {
     { id: "c1", name: "Co-op night" },
     { id: "c2", name: "Backlog" },
   ],
-  settings: { minimizeOnLaunch: true, closeToTray: true, steamgriddbKey: null, torboxKey: "sample-key", torboxFolder: null, torboxAuto: false, torboxFilter: { gamesOnly: true, hideMedia: true, keywords: ["1080p", "720p", "x264", "season"], minSizeGb: 1 } },
+  settings: { minimizeOnLaunch: true, closeToTray: true, steamgriddbKey: null, torboxKey: "sample-key", torboxFolder: null, torboxAuto: false, torboxFilter: { gamesOnly: true, hideMedia: true, keywords: ["1080p", "720p", "x264", "season"], minSizeGb: 1 }, launchbox: true },
   torbox: { seen: [], downloaded: [] },
 };
 
@@ -229,6 +229,9 @@ export const mockBackend: Backend = {
         ];
         break;
       }
+      case "search_launchbox":
+        result = [];
+        break;
       case "search_steam":
         result = library.games
           .filter((g) => g.meta.steamAppId && g.title.toLowerCase().includes(String(args.query).toLowerCase().slice(0, 4)))

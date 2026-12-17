@@ -22,7 +22,9 @@ import {
 import { api, errorText, mediaSrc, pickFile } from "../lib/api";
 import { accentColors } from "../lib/color";
 import { formatPlaytime, formatSize, splitList } from "../lib/format";
-import type { ArtKind, ExeCandidate, Game, SearchHit } from "../lib/types";
+import type { ArtKind, ExeCandidate, Game } from "../lib/types";
+
+type MatchHit = { source: "steam" | "launchbox"; id: number; name: string; sub: string; image?: string | null };
 import { patchGame, useGame, useStore, type SettingsTab, useCollections } from "../store";
 import { Button, Checkbox, ConfirmButton, Field, Modal, ModalHeader, Spinner, Toggle, inputBase, inputClass } from "./ui";
 
@@ -235,7 +237,8 @@ function Tag({ children, tone }: { children: ReactNode; tone?: "good" }) {
 function MetadataTab({ game }: { game: Game }) {
   const { busy, run } = useAsync();
   const [query, setQuery] = useState(game.meta.name ?? game.title);
-  const [results, setResults] = useState<SearchHit[] | null>(null);
+  const [results, setResults] = useState<MatchHit[] | null>(null);
+  const launchboxOn = useStore((s) => s.library?.settings.launchbox ?? true);
   const [form, setForm] = useState(() => formFrom(game));
   const [dirty, setDirty] = useState(false);
 
@@ -245,7 +248,11 @@ function MetadataTab({ game }: { game: Game }) {
 
   const search = () =>
     run("search", async () => {
-      setResults(await api.searchSteam(query));
+      const [steam, lb] = await Promise.all([api.searchSteam(query), launchboxOn ? api.searchLaunchbox(query).catch(() => []) : []]);
+      setResults([
+        ...steam.map((r): MatchHit => ({ source: "steam", id: r.appId, name: r.name, sub: `Steam app ${r.appId}`, image: r.image })),
+        ...lb.map((r): MatchHit => ({ source: "launchbox", id: r.id, name: r.name, sub: `LaunchBox · ${r.platform}${r.year ? ` · ${r.year}` : ""}`, image: r.image })),
+      ]);
     });
   const update = (k: Exclude<keyof typeof form, "genres">, v: string) => {
     setForm({ ...form, [k]: v });
@@ -268,7 +275,7 @@ function MetadataTab({ game }: { game: Game }) {
     );
 
   const statusText: Record<Game["metaStatus"], string> = {
-    matched: `Matched on Steam: ${game.meta.name ?? game.title}`,
+    matched: `Matched on ${game.meta.launchboxId ? "LaunchBox" : "Steam"}: ${game.meta.name ?? game.title}`,
     pending: "Looking for this game…",
     notFound: "No match found automatically.",
     error: "Couldn't reach Steam last time. Try refreshing.",
@@ -296,7 +303,7 @@ function MetadataTab({ game }: { game: Game }) {
         <div className="flex gap-2">
           <div className="relative flex-1">
             <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} placeholder="Search Steam for the right game" className={`${inputClass} pl-9`} />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} placeholder={launchboxOn ? "Search Steam and LaunchBox for the right game" : "Search Steam for the right game"} className={`${inputClass} pl-9`} />
           </div>
           <Button onClick={search} disabled={!query.trim()} icon={busy === "search" ? <Spinner /> : null}>
             Search
@@ -308,13 +315,18 @@ function MetadataTab({ game }: { game: Game }) {
               <div className="mt-3 max-h-[280px] divide-y divide-white/[0.05] overflow-y-auto rounded-xl ring-1 ring-white/[0.07]">
                 {results.length === 0 && <div className="px-4 py-4 text-[13px] text-zinc-500">Nothing found. Try a shorter name.</div>}
                 {results.map((r) => {
-                  const current = r.appId === game.meta.steamAppId;
+                  const current = r.id === (r.source === "steam" ? game.meta.steamAppId : game.meta.launchboxId);
+                  const key = `${r.source}${r.id}`;
                   return (
-                    <div key={r.appId} className="flex items-center gap-3 px-3 py-2">
-                      <img src={r.image} alt="" className="h-[38px] w-[102px] shrink-0 rounded-md bg-white/5 object-cover" />
+                    <div key={key} className="flex items-center gap-3 px-3 py-2">
+                      {r.image ? (
+                        <img src={r.image} alt="" className={`h-[38px] shrink-0 rounded-md bg-white/5 ${r.source === "steam" ? "w-[102px] object-cover" : "w-[102px] object-contain"}`} />
+                      ) : (
+                        <div className="h-[38px] w-[102px] shrink-0 rounded-md bg-white/5" />
+                      )}
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[13px] font-medium">{r.name}</div>
-                        <div className="text-[11.5px] text-zinc-500">Steam app {r.appId}</div>
+                        <div className="truncate text-[11.5px] text-zinc-500">{r.sub}</div>
                       </div>
                       {current ? (
                         <Tag tone="good">Current</Tag>
@@ -322,13 +334,13 @@ function MetadataTab({ game }: { game: Game }) {
                         <Button
                           size="sm"
                           variant="primary"
-                          icon={busy === `m${r.appId}` ? <Spinner /> : <Link2 size={13} />}
+                          icon={busy === `m${key}` ? <Spinner /> : <Link2 size={13} />}
                           disabled={busy != null}
                           onClick={() =>
                             run(
-                              `m${r.appId}`,
+                              `m${key}`,
                               async () => {
-                                await api.setMatch(game.id, r.appId);
+                                await (r.source === "steam" ? api.setMatch(game.id, r.id) : api.setLaunchboxMatch(game.id, r.id));
                                 setResults(null);
                                 setDirty(false);
                               },

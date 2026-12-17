@@ -22,6 +22,12 @@ export default function App() {
     const setTbJobs = useStore.getState().setTbJobs;
     const unsubs: Promise<() => void>[] = [
       on<Library>("library", setLibrary),
+      on<string>("lbdb", (state) => {
+        const t = useStore.getState().toast;
+        if (state === "downloading") t("Downloading the LaunchBox games database (about 110 MB) to find games that aren’t on Steam…");
+        else if (state === "ready") t("LaunchBox games database ready");
+        else if (state === "failed") t("Couldn’t download the LaunchBox games database. It will try again later.", "error");
+      }),
       on<Status>("status", setStatus),
       on<TbJob[]>("torbox-jobs", (jobs) => {
         // Tell the user when a download lands in the library

@@ -4,6 +4,7 @@ export type MetaStatus = "pending" | "matched" | "notFound" | "error" | "unlinke
 
 export interface GameMeta {
   steamAppId?: number | null;
+  launchboxId?: number | null;
   name?: string | null;
   description?: string | null;
   developers: string[];
@@ -62,6 +63,7 @@ export interface Settings {
   torboxFolder?: string | null;
   torboxAuto: boolean;
   torboxFilter: TorboxFilter;
+  launchbox: boolean;
 }
 
 export interface TorboxFilter {
@@ -159,6 +161,14 @@ export interface ExeCandidate {
 export interface ManualSuggestion {
   folder: string;
   title: string;
+}
+
+export interface LbHit {
+  id: number;
+  name: string;
+  platform: string;
+  year?: string | null;
+  image?: string | null;
 }
 
 export interface SearchHit {

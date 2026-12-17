@@ -624,6 +624,7 @@ fn parse_steam(data: &Value) -> (GameMeta, GameDetails) {
 
     let req = &data["pc_requirements"];
     let meta = GameMeta {
+        launchbox_id: None,
         steam_app_id: app_id,
         name: data["name"].as_str().map(strip_marks),
         description: data["short_description"].as_str().map(decode_entities),
@@ -826,7 +827,7 @@ pub fn accent_from_image(path: &Path) -> Option<String> {
 pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let http = state.http.clone();
-    let (title, folder_name, current_app_id, status, sgdb_key) = {
+    let (title, folder_name, current_app_id, current_lb, status, sgdb_key) = {
         let lib = state.lib.lock().unwrap();
         let g = lib
             .games
@@ -837,6 +838,7 @@ pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Resu
             g.title.clone(),
             g.folder_name.clone(),
             g.meta.steam_app_id,
+            g.meta.launchbox_id,
             g.meta_status,
             lib.settings
                 .steamgriddb_key
@@ -846,6 +848,12 @@ pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Resu
     };
     if status == MetaStatus::Unlinked && force_app_id.is_none() {
         return Ok(());
+    }
+    // Matched on LaunchBox before: refresh from there
+    if let (None, None, Some(lb)) = (force_app_id, current_app_id, current_lb) {
+        if let Some(rec) = crate::launchbox::by_id(app, lb).await {
+            return apply_launchbox(app, id, rec, &http, sgdb_key.as_deref()).await;
+        }
     }
 
     // 1. Work out which Steam app this is
@@ -873,11 +881,40 @@ pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Resu
         }
     }
 
+    // A loose Steam match (say "League of Legends" -> a spin-off) gets checked against LaunchBox.
+    // An exact LaunchBox match either says which Steam app it really is, or that it isn't on Steam.
+    if force_app_id.is_none() && current_app_id.is_none() {
+        if let Some(d) = &data {
+            let name = d["name"].as_str().unwrap_or_default().to_string();
+            let chosen = d["steam_appid"].as_u64().map(|v| v as u32);
+            let from_folder = crate::scanner::clean_title(&folder_name);
+            if name_score(&title, &name).max(name_score(&from_folder, &name)) < 0.9 {
+                if let Some(rec) = crate::launchbox::find_exact(app, &title, &folder_name).await {
+                    match rec.steam {
+                        None => return apply_launchbox(app, id, rec, &http, sgdb_key.as_deref()).await,
+                        Some(sid) if Some(sid) != chosen => {
+                            if let Some(better) = steam_app(&http, sid).await? {
+                                data = Some(better);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     let media = state.media_dir(id);
     let _ = std::fs::create_dir_all(&media);
 
     let Some(data) = data else {
-        // Not on Steam: SteamGridDB can still provide artwork
+        // Not on Steam: try the LaunchBox Games Database
+        if force_app_id.is_none() {
+            if let Some(rec) = crate::launchbox::find(app, &title, &folder_name).await {
+                return apply_launchbox(app, id, rec, &http, sgdb_key.as_deref()).await;
+            }
+        }
+        // Nothing anywhere: SteamGridDB can still provide artwork
         let mut downloaded = Vec::new();
         if let Some(key) = &sgdb_key {
             let urls = sgdb_art(&http, key, None, &title).await;
@@ -898,15 +935,34 @@ pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Resu
     let app_id = meta.steam_app_id;
 
     // 3. Artwork: Steam first, SteamGridDB for anything Steam lacks
-    let mut urls = match app_id {
+    let urls = match app_id {
         Some(a) => steam_art(&http, a).await,
         None => ArtUrls::default(),
     };
-    let mut downloaded = download_art(app, id, &http, &media, std::mem::take(&mut urls)).await;
+    fetch_art(app, id, &http, &media, urls, sgdb_key.as_deref(), app_id, &title).await;
+
+    // 4. Save, keeping anything the user edited by hand
+    save_match(app, id, meta, &details);
+    Ok(())
+}
+
+/// Download artwork, filling gaps from SteamGridDB when a key is set.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_art(
+    app: &AppHandle,
+    id: &str,
+    http: &reqwest::Client,
+    media: &Path,
+    urls: ArtUrls,
+    sgdb_key: Option<&str>,
+    app_id: Option<u32>,
+    title: &str,
+) {
+    let mut downloaded = download_art(app, id, http, media, urls).await;
     let have = |k: &str, d: &Vec<(String, PathBuf)>| d.iter().any(|(kind, _)| kind == k);
-    if let Some(key) = &sgdb_key {
+    if let Some(key) = sgdb_key {
         if !have("cover", &downloaded) || !have("hero", &downloaded) || !have("logo", &downloaded) {
-            let mut extra = sgdb_art(&http, key, app_id, &title).await;
+            let mut extra = sgdb_art(http, key, app_id, title).await;
             if have("cover", &downloaded) {
                 extra.cover = None;
             }
@@ -916,13 +972,16 @@ pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Resu
             if have("logo", &downloaded) {
                 extra.logo = None;
             }
-            downloaded.extend(download_art(app, id, &http, &media, extra).await);
+            downloaded.extend(download_art(app, id, http, media, extra).await);
         }
     }
     apply_art(app, id, downloaded);
+}
 
-    // 4. Save, keeping anything the user edited by hand
-    state.save_details(id, &details);
+/// Store matched metadata, keeping anything the user edited by hand.
+fn save_match(app: &AppHandle, id: &str, meta: GameMeta, details: &GameDetails) {
+    let state = app.state::<AppState>();
+    state.save_details(id, details);
     {
         let mut lib = state.lib.lock().unwrap();
         if let Some(g) = lib.games.iter_mut().find(|g| g.id == id) {
@@ -953,6 +1012,90 @@ pub async fn fetch(app: &AppHandle, id: &str, force_app_id: Option<u32>) -> Resu
         }
     }
     changed(app);
+}
+
+/// Match a game to a specific LaunchBox entry (from "Find match").
+pub async fn fetch_launchbox(app: &AppHandle, id: &str, lb_id: u32) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let http = state.http.clone();
+    let key = state
+        .lib
+        .lock()
+        .unwrap()
+        .settings
+        .steamgriddb_key
+        .clone()
+        .filter(|k| !k.trim().is_empty());
+    let rec = crate::launchbox::by_id(app, lb_id)
+        .await
+        .ok_or("Couldn't load that game from the LaunchBox database.")?;
+    apply_launchbox(app, id, rec, &http, key.as_deref()).await
+}
+
+async fn apply_launchbox(
+    app: &AppHandle,
+    id: &str,
+    rec: crate::launchbox::LbGame,
+    http: &reqwest::Client,
+    sgdb_key: Option<&str>,
+) -> Result<(), String> {
+    use crate::launchbox::{about_html, image_url, release_text, short_description, youtube_id};
+    let split = |s: &Option<String>| -> Vec<String> {
+        s.as_deref()
+            .map(|v| v.split(';').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let mut features = Vec::new();
+    match rec.max_players {
+        Some(1) => features.push("Single-player".to_string()),
+        Some(n) if n > 1 => features.push("Multi-player".to_string()),
+        _ => {}
+    }
+    if rec.coop {
+        features.push("Co-op".to_string());
+    }
+    let meta = GameMeta {
+        launchbox_id: Some(rec.id),
+        name: Some(rec.name.clone()),
+        description: rec.overview.as_deref().map(short_description),
+        developers: split(&rec.developer),
+        publishers: split(&rec.publisher),
+        release_date: rec.release.as_deref().map(release_text),
+        genres: rec.genres.clone(),
+        features,
+        website: rec.wiki.clone(),
+        ..Default::default()
+    };
+    let shot_urls: Vec<String> = rec.shots.iter().map(|f| format!("{}{f}", crate::launchbox::IMAGE_BASE)).collect();
+    let details = GameDetails {
+        about_html: rec.overview.as_deref().map(about_html),
+        screenshots: shot_urls
+            .iter()
+            .map(|u| Screenshot { thumb: u.clone(), full: u.clone() })
+            .collect(),
+        trailers: rec
+            .video
+            .as_deref()
+            .and_then(youtube_id)
+            .map(|v| Trailer {
+                name: "Watch the trailer on YouTube".into(),
+                thumb: format!("https://i.ytimg.com/vi/{v}/hqdefault.jpg"),
+                hls: format!("youtube:{v}"),
+            })
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let urls = ArtUrls {
+        cover: image_url(&rec.cover),
+        hero: image_url(&rec.hero),
+        logo: image_url(&rec.logo),
+        header: shot_urls.first().cloned().or(image_url(&rec.hero)),
+    };
+    let media = app.state::<AppState>().media_dir(id);
+    let _ = std::fs::create_dir_all(&media);
+    fetch_art(app, id, http, &media, urls, sgdb_key, None, &rec.name).await;
+    save_match(app, id, meta, &details);
     Ok(())
 }
 

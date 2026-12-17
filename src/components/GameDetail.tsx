@@ -54,7 +54,7 @@ function DetailPage({ game }: { game: Game }) {
   const scroller = useRef<HTMLDivElement>(null);
 
   // Reload details whenever the metadata changes (e.g. after "Fix match")
-  const metaKey = `${game.meta.steamAppId ?? ""}-${game.metaStatus}`;
+  const metaKey = `${game.meta.steamAppId ?? ""}-${game.meta.launchboxId ?? ""}-${game.metaStatus}`;
   useEffect(() => {
     let alive = true;
     api.getDetails(game.id).then((d) => alive && setDetails(d));
@@ -177,7 +177,7 @@ function Hero({
   const [inView, setInView] = useState(true);
   const ref = useRef<HTMLElement>(null);
   const video = useRef<HTMLVideoElement>(null);
-  const trailer = details?.trailers[0]?.hls ?? game.meta.previewVideo ?? null;
+  const trailer = details?.trailers.find((t) => !t.hls.startsWith("youtube:"))?.hls ?? game.meta.previewVideo ?? null;
 
   // Start the background trailer after a moment, like a streaming service
   useEffect(() => {
@@ -512,7 +512,11 @@ function MediaGallery({ details, onPlayingChange }: { details: GameDetails; onPl
                   className="h-full w-full bg-black object-contain"
                 />
               ) : (
-                <button className="group/play absolute inset-0" onClick={() => setStarted(true)} aria-label={`Play ${current.name}`}>
+                <button
+                  className="group/play absolute inset-0"
+                  onClick={() => (current.src.startsWith("youtube:") ? api.openUrl(`https://www.youtube.com/watch?v=${current.src.slice(8)}`) : setStarted(true))}
+                  aria-label={`Play ${current.name}`}
+                >
                   <img src={current.thumb.replace("movie.293x165", "movie.616x353")} onError={(e) => ((e.target as HTMLImageElement).src = current.thumb)} alt="" className="h-full w-full object-cover opacity-80" />
                   <span className="absolute inset-0 bg-gradient-to-t from-black/70 to-transparent" />
                   <span className="absolute left-1/2 top-1/2 flex size-[72px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-zinc-950 shadow-2xl transition-transform duration-300 group-hover/play:scale-110">
@@ -862,6 +866,13 @@ function DetailsCard({ game }: { game: Game }) {
       "Store page",
       <button onClick={() => api.openUrl(`https://store.steampowered.com/app/${m.steamAppId}`)} className="inline-flex items-center gap-1 text-zinc-200 hover:text-white hover:underline">
         Steam <ExternalLink size={12} />
+      </button>,
+    ]);
+  if (m.launchboxId)
+    rows.push([
+      "Info from",
+      <button onClick={() => api.openUrl(`https://gamesdb.launchbox-app.com/games/details/${m.launchboxId}`)} className="inline-flex items-center gap-1 text-zinc-200 hover:text-white hover:underline">
+        LaunchBox <ExternalLink size={12} />
       </button>,
     ]);
   if (rows.length === 0) return null;

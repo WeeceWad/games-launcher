@@ -216,6 +216,14 @@ function GameInfoTab() {
     <>
       <section>
         <SectionTitle title="Where game info comes from" hint="Descriptions, trailers, screenshots and artwork come from Steam’s store. No account needed." />
+        <div className="mb-3 divide-y divide-white/[0.05]">
+          <Toggle
+            checked={settings.launchbox}
+            onChange={(v) => save({ launchbox: v })}
+            label="Use LaunchBox for games not on Steam"
+            hint="Downloads the free LaunchBox games database (about 110 MB, around 210 MB once unpacked) the first time a game isn’t found on Steam, and refreshes it weekly. Covers other stores and consoles."
+          />
+        </div>
         <Button
           icon={<RefreshCw size={14} />}
           onClick={async () => {
