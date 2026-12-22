@@ -19,7 +19,7 @@ import {
   Upload,
   Wand2,
 } from "lucide-react";
-import { api, errorText, mediaSrc, pickFile } from "../lib/api";
+import { api, errorText, mediaSrc, pickFile, pickFolder } from "../lib/api";
 import { accentColors } from "../lib/color";
 import { formatPlaytime, formatSize, splitList } from "../lib/format";
 import type { ArtKind, ExeCandidate, Game } from "../lib/types";
@@ -133,7 +133,7 @@ function GeneralTab({ game }: { game: Game }) {
   useEffect(() => setTitle(game.title), [game.title]);
   useEffect(() => {
     api.listExes(game.id).then(setExes).catch(() => setExes([]));
-  }, [game.id]);
+  }, [game.id, game.folder]);
 
   const saveTitle = () => {
     if (title.trim() && title.trim() !== game.title) patchGame(game.id, { title: title.trim() });
@@ -148,6 +148,13 @@ function GeneralTab({ game }: { game: Game }) {
     });
     if (file) chooseExe(file);
   };
+  const changeFolder = () =>
+    run("folder", async () => {
+      const folder = await pickFolder(`Choose the folder for ${game.title}`);
+      if (!folder) return;
+      await api.setFolder(game.id, folder);
+      useStore.getState().toast("Game folder updated");
+    });
   const exeLocked = game.locked.includes("exe");
 
   return (
@@ -211,11 +218,14 @@ function GeneralTab({ game }: { game: Game }) {
         )}
       </Section>
 
-      <Section title="Folder">
+      <Section title="Folder" description="Moved the game, or want to use a different version? Point it at the new folder. Playtime and game info are kept.">
         <div className="flex items-center gap-3 rounded-xl bg-white/[0.03] px-4 py-3 ring-1 ring-white/[0.06]">
           <span className="min-w-0 flex-1 truncate text-[13px] text-zinc-300 selectable">{game.folder}</span>
           <Button size="sm" variant="ghost" icon={<FolderOpen size={14} />} onClick={() => api.openFolder(game.folder)}>
             Open
+          </Button>
+          <Button size="sm" disabled={busy === "folder"} icon={busy === "folder" ? <Spinner /> : null} onClick={changeFolder}>
+            Change…
           </Button>
         </div>
       </Section>

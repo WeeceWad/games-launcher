@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
 
 use crate::models::{ExeCandidate, Game, MetaStatus, now_ms};
-use crate::state::{AppState, changed, emit_status, path_key};
+use crate::state::{AppState, changed, emit_status, is_inside, path_key};
 
 /// Exe names containing any of these are never picked automatically
 /// (uninstallers, installers, redistributables, crash reporters, anti-cheat services...).
@@ -465,6 +465,21 @@ pub fn guess_game_folder(exe: &Path) -> PathBuf {
     dir
 }
 
+/// A game added by hand lives wherever its exe is: when the exe was changed to one
+/// somewhere else, move the game's folder along. Returns true if it moved.
+pub fn follow_exe(g: &mut Game) -> bool {
+    let Some(exe) = g.exe.as_ref().filter(|e| g.manual && !is_inside(e, &g.folder)) else {
+        return false;
+    };
+    let folder = guess_game_folder(Path::new(exe));
+    g.folder_name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    g.folder = folder.to_string_lossy().to_string();
+    true
+}
+
 /// Add a downloaded folder outside the games folders as a single game (if it has a game exe).
 pub fn add_single(app: &AppHandle, folder: &Path) -> Option<String> {
     let folder_name = folder
@@ -561,7 +576,12 @@ pub fn upsert_folder(app: &AppHandle, root: &Path, folder: &Path) -> Option<(Str
             Some((g.id.clone(), wants_meta))
         }
         None => {
-            if !has_any_exe(folder) {
+            // Already in the library as a game whose folder was changed by hand
+            let dir = folder.to_string_lossy();
+            let covered = state.lib.lock().unwrap().games.iter().any(|g| {
+                g.manual && (is_inside(&g.folder, &dir) || path_key(&g.folder) == key)
+            });
+            if covered || !has_any_exe(folder) {
                 return None;
             }
             let game = new_game(root, folder);
@@ -639,6 +659,11 @@ pub fn scan_all(app: &AppHandle) {
                         .as_ref()
                         .map(|e| Path::new(e).is_file())
                         .unwrap_or(false);
+                    if !g.missing {
+                        if follow_exe(g) {
+                            ids.push(g.id.clone());
+                        }
+                    }
                     continue;
                 }
                 let root_known = root_keys.contains(&path_key(&g.root));
@@ -666,6 +691,19 @@ pub fn scan_all(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_follows_exe() {
+        let mut g = Game {
+            manual: true,
+            folder: "D:\\Ports\\Old 1.3".into(),
+            exe: Some("D:\\Ports\\New\\game.exe".into()),
+            ..Default::default()
+        };
+        assert!(follow_exe(&mut g));
+        assert_eq!((g.folder.as_str(), g.folder_name.as_str()), ("D:\\Ports\\New", "New"));
+        assert!(!follow_exe(&mut g));
+    }
 
     #[test]
     fn cleans_titles() {

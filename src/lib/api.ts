@@ -64,6 +64,7 @@ export const api = {
   removeGame: (id: string) => call<void>("remove_game", { id }),
   updateGame: (id: string, patch: GamePatch) => call<void>("update_game", { id, patch }),
   listExes: (id: string) => call<ExeCandidate[]>("list_exes", { id }),
+  setFolder: (id: string, folder: string) => call<void>("set_folder", { id, folder }),
   resetExe: (id: string) => call<string | null>("reset_exe", { id }),
   searchSteam: (query: string) => call<SearchHit[]>("search_steam", { query }),
   setMatch: (id: string, appId: number) => call<void>("set_match", { id, appId }),

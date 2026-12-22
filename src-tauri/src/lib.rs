@@ -120,6 +120,7 @@ pub fn run() {
             commands::update_game,
             commands::list_exes,
             commands::reset_exe,
+            commands::set_folder,
             commands::search_steam,
             commands::set_match,
             commands::search_launchbox,

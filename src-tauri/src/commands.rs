@@ -9,7 +9,7 @@ use crate::models::{
     SearchHit, Settings, Status, now_ms,
 };
 use crate::scanner;
-use crate::state::{AppState, changed, path_key};
+use crate::state::{AppState, changed, is_inside, path_key};
 use crate::torbox;
 
 type Res<T> = Result<T, String>;
@@ -225,6 +225,10 @@ pub fn update_game(
             }
             g.exe = Some(exe);
             g.lock("exe");
+            if scanner::follow_exe(g) {
+                let (app, id) = (app.clone(), id.clone());
+                std::thread::spawn(move || scanner::update_size(&app, &id));
+            }
         }
         if let Some(v) = patch.favorite {
             g.favorite = v;
@@ -319,6 +323,79 @@ pub fn list_exes(state: State<AppState>, id: String) -> Res<Vec<ExeCandidate>> {
         (g.folder.clone(), g.title.clone())
     };
     Ok(scanner::find_exes(Path::new(&folder), &title))
+}
+
+/// Point a game at another folder (it was moved, or a different version should be used).
+/// Everything else about the game stays; the exe is picked again if it isn't in there.
+#[tauri::command(async)]
+pub fn set_folder(app: AppHandle, state: State<AppState>, id: String, folder: String) -> Res<()> {
+    let dir = PathBuf::from(folder.trim());
+    if !dir.is_dir() {
+        return Err("That folder doesn't exist.".into());
+    }
+    let folder = dir.to_string_lossy().to_string();
+    let key = path_key(&folder);
+    let (title, old_exe) = {
+        let lib = state.lib.lock().unwrap();
+        if lib.folders.iter().any(|f| path_key(f) == key || is_inside(f, &folder)) {
+            return Err("That folder holds all your games. Pick the folder of just this game.".into());
+        }
+        let g = lib.games.iter().find(|g| g.id == id).ok_or("Game not found.")?;
+        (g.title.clone(), g.exe.clone())
+    };
+    let kept = old_exe.filter(|e| is_inside(e, &folder) && Path::new(e).is_file());
+    let repick = kept.is_none();
+    let exe = kept
+        .or_else(|| scanner::best_exe(&dir, &title))
+        .ok_or("No game exe found in that folder.")?;
+    let mut replaced = None;
+    {
+        let mut lib = state.lib.lock().unwrap();
+        if let Some(pos) = lib.games.iter().position(|g| g.id != id && path_key(&g.folder) == key) {
+            // A moved game may already have been picked up again by a scan. Replace that
+            // entry, unless the user has done something with it.
+            let o = &lib.games[pos];
+            let untouched = !o.manual
+                && !o.favorite
+                && !o.hidden
+                && o.playtime_secs == 0
+                && o.last_played.is_none()
+                && o.status.is_none()
+                && o.rating.is_none()
+                && o.notes.is_empty()
+                && o.collections.is_empty()
+                && o.locked.is_empty();
+            if !untouched {
+                return Err(format!("{} already uses that folder.", o.title));
+            }
+            replaced = Some(lib.games.remove(pos).id);
+        }
+        let parent = dir.parent().map(|p| path_key(&p.to_string_lossy()));
+        let root = lib.folders.iter().find(|f| Some(path_key(f)) == parent).cloned();
+        let g = lib.games.iter_mut().find(|g| g.id == id).ok_or("Game not found.")?;
+        // Outside the games folders it is kept like a game added by hand
+        g.manual = root.is_none();
+        g.root = root.unwrap_or_default();
+        g.folder_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        g.folder = folder;
+        g.missing = false;
+        g.exe = Some(exe);
+        if g.manual {
+            g.lock("exe");
+        } else if repick {
+            g.unlock("exe");
+        }
+    }
+    if let Some(old) = replaced {
+        let _ = std::fs::remove_dir_all(state.media_dir(&old));
+        state.delete_details(&old);
+    }
+    changed(&app);
+    scanner::update_size(&app, &id);
+    Ok(())
 }
 
 /// Forget the hand-picked exe and let the launcher choose again.
