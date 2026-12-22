@@ -177,6 +177,11 @@ pub fn emit_status(app: &AppHandle) {
 }
 
 /// Case-insensitive key for comparing Windows paths.
+/// Is `path` somewhere inside `dir`?
+pub fn is_inside(path: &str, dir: &str) -> bool {
+    path_key(path).starts_with(&format!("{}\\", path_key(dir)))
+}
+
 pub fn path_key(p: &str) -> String {
     p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
