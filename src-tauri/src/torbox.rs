@@ -4,6 +4,7 @@
 //! Files are written into a hidden `.Name.part` folder first and renamed when complete, so a
 //! half-finished download never shows up in the library.
 
+use std::future::Future;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -79,7 +80,6 @@ pub struct TbItem {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TbAccount {
-    pub email: String,
     pub subscribed: bool,
     pub premium_until: Option<String>,
 }
@@ -99,13 +99,84 @@ pub struct TbJob {
     /// starting | downloading | finishing | done | error | cancelled
     pub status: String,
     pub error: Option<String>,
+    /// Why it's waiting to try again, while the connection is down.
+    pub note: Option<String>,
     /// The game created from it, if a game exe was found.
     pub game_id: Option<String>,
 }
 
-fn net_err(e: reqwest::Error) -> String {
+/// Let's Encrypt's public root certificates, which TorBox's download servers rely on. A PC
+/// that has missed Windows certificate updates doesn't have them.
+const LETS_ENCRYPT_ROOTS: &[u8] = include_bytes!("../certs/letsencrypt-roots.pem");
+
+fn download_certs() -> Vec<reqwest::Certificate> {
+    reqwest::Certificate::from_pem_bundle(LETS_ENCRYPT_ROOTS).unwrap_or_default()
+}
+
+fn download_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("GamesLauncher/0.1 (+desktop)")
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .tls_certs_merge(download_certs())
+        .build()
+        .expect("download client")
+}
+
+/// A failed request in plain words, plus the underlying reason.
+fn net_err(e: reqwest::Error, server: &str) -> String {
+    let mut chain = Vec::new();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        chain.push(s.to_string());
+        source = s.source();
+    }
+    let all = chain.join(" ").to_lowercase();
+    let what = if all.contains("dns error") {
+        format!("This PC can't find {server}. The network, a VPN or antivirus may be blocking it.")
+    } else if all.contains("certificate") {
+        format!(
+            "This PC doesn't trust the connection to {server}. Antivirus or the network may be interfering."
+        )
+    } else if e.is_connect() {
+        format!(
+            "Couldn't connect to {server}. A firewall, VPN, antivirus or the network may be blocking it."
+        )
+    } else if e.is_timeout() {
+        format!("{server} took too long to answer.")
+    } else {
+        format!("The connection to {server} dropped.")
+    };
     // Never show URLs: TorBox download links carry the API key
-    format!("Couldn't reach TorBox ({})", e.without_url())
+    match chain.last().filter(|c| !c.contains("://")) {
+        Some(cause) => format!("{what} ({cause})"),
+        None => what,
+    }
+}
+
+/// Why a request failed, and how many times in a row that may happen before giving up.
+#[derive(Debug)]
+struct Fail {
+    msg: String,
+    tries: u32,
+}
+
+impl Fail {
+    /// Trying again won't help.
+    fn stop(msg: String) -> Self {
+        Self { msg, tries: 0 }
+    }
+    /// The server answered, but not with what was asked for.
+    fn reply(msg: String) -> Self {
+        Self { msg, tries: 5 }
+    }
+    /// The connection itself failed.
+    fn network(e: reqwest::Error, server: &str) -> Self {
+        Self {
+            msg: net_err(e, server),
+            tries: 30,
+        }
+    }
 }
 
 async fn api_get(
@@ -114,31 +185,44 @@ async fn api_get(
     path: &str,
     query: &[(&str, String)],
 ) -> Result<Value, String> {
+    api_call(http, key, path, query).await.map_err(|f| f.msg)
+}
+
+async fn api_call(
+    http: &reqwest::Client,
+    key: &str,
+    path: &str,
+    query: &[(&str, String)],
+) -> Result<Value, Fail> {
     let res = http
         .get(format!("{API}/{path}"))
         .bearer_auth(key)
         .query(query)
+        // Big accounts can take a while to list
+        .timeout(Duration::from_secs(60))
         .send()
         .await
-        .map_err(net_err)?;
+        .map_err(|e| Fail::network(e, "TorBox"))?;
     let status = res.status();
     let v: Value = res
         .json()
         .await
-        .map_err(|_| format!("TorBox sent an unexpected reply ({status})."))?;
+        .map_err(|_| Fail::reply(format!("TorBox sent an unexpected reply ({status}).")))?;
     if status.as_u16() == 401
         || status.as_u16() == 403
         || v["error"].as_str() == Some("BAD_TOKEN")
         || v["error"].as_str() == Some("AUTH_ERROR")
     {
-        return Err("TorBox didn't accept the API key. Check it in Settings → TorBox.".into());
+        return Err(Fail::stop(
+            "TorBox didn't accept the API key. Check it in Settings → TorBox.".into(),
+        ));
     }
     if v["success"].as_bool() != Some(true) {
         let detail = v["detail"]
             .as_str()
             .or(v["error"].as_str())
             .unwrap_or("TorBox request failed.");
-        return Err(detail.to_string());
+        return Err(Fail::reply(detail.to_string()));
     }
     Ok(v["data"].clone())
 }
@@ -159,7 +243,6 @@ pub fn api_key(app: &AppHandle) -> Result<String, String> {
 pub async fn account(http: &reqwest::Client, key: &str) -> Result<TbAccount, String> {
     let d = api_get(http, key, "user/me", &[]).await?;
     Ok(TbAccount {
-        email: d["email"].as_str().unwrap_or_default().to_string(),
         subscribed: d["is_subscribed"].as_bool().unwrap_or(false),
         premium_until: d["premium_expires_at"]
             .as_str()
@@ -309,8 +392,8 @@ async fn request_link(
     kind: Kind,
     id: u64,
     file_id: u64,
-) -> Result<String, String> {
-    let d = api_get(
+) -> Result<String, Fail> {
+    let d = api_call(
         http,
         key,
         &format!("{}/requestdl", kind.base()),
@@ -323,7 +406,7 @@ async fn request_link(
     .await?;
     d.as_str()
         .map(String::from)
-        .ok_or_else(|| "TorBox didn't return a download link.".into())
+        .ok_or_else(|| Fail::reply("TorBox didn't return a download link.".into()))
 }
 
 /// Add a torrent to TorBox from a magnet link or a .torrent file. Returns the new item's key.
@@ -374,7 +457,7 @@ pub async fn add_torrent(
         .multipart(form)
         .send()
         .await
-        .map_err(net_err)?;
+        .map_err(|e| net_err(e, "TorBox"))?;
     let status = res.status();
     let v: Value = res
         .json()
@@ -462,8 +545,64 @@ fn is_inside(child: &Path, parent: &Path) -> bool {
         || child.starts_with(parent)
 }
 
-/// A folder name in `root` not used by anything yet (also not by a download in progress).
-fn free_folder_name(root: &Path, base: &str) -> String {
+/// The files of an item: id, path inside its folder, size.
+fn item_files(item: &Value) -> Vec<(u64, PathBuf, u64)> {
+    let files: Vec<(u64, String, u64)> = item["files"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| {
+                    Some((
+                        f["id"].as_u64()?,
+                        f["name"].as_str().or(f["short_name"].as_str())?.to_string(),
+                        f["size"].as_u64().unwrap_or(0),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rels = relative_paths(&files.iter().map(|f| f.1.clone()).collect::<Vec<_>>());
+    files
+        .into_iter()
+        .zip(rels)
+        .map(|((id, _, size), rel)| (id, rel, size))
+        .collect()
+}
+
+fn part_dir(root: &Path, name: &str) -> PathBuf {
+    root.join(format!(".{name}.part"))
+}
+
+/// Bytes already saved in an unfinished download's folder, if it's a download of exactly these
+/// files: nothing else in there, and only the last one written may be incomplete.
+fn saved_so_far(part: &Path, files: &[(u64, PathBuf, u64)]) -> Option<u64> {
+    let (mut total, mut unfinished) = (0, 0);
+    for entry in walkdir::WalkDir::new(part) {
+        let entry = entry.ok()?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(part).ok()?;
+        let size = files.iter().find(|f| f.1 == rel)?.2;
+        let have = entry.metadata().ok()?.len();
+        if have > size {
+            return None;
+        }
+        unfinished += (have < size) as u32;
+        total += have;
+    }
+    (unfinished <= 1).then_some(total)
+}
+
+/// The folder name to save into: the one with the most of this download already in it,
+/// otherwise a name nothing uses yet.
+fn pick_folder_name(
+    root: &Path,
+    base: &str,
+    files: &[(u64, PathBuf, u64)],
+    busy: impl Fn(&Path) -> bool,
+) -> String {
+    let mut best: Option<(u64, String)> = None;
     let mut n = 1;
     loop {
         let name = if n == 1 {
@@ -471,10 +610,23 @@ fn free_folder_name(root: &Path, base: &str) -> String {
         } else {
             format!("{base} ({n})")
         };
-        if !root.join(&name).exists() && !root.join(format!(".{name}.part")).exists() {
-            return name;
-        }
         n += 1;
+        let taken = root.join(&name).exists();
+        let part = part_dir(root, &name);
+        if !part.exists() {
+            if taken {
+                continue;
+            }
+            return best.map(|b| b.1).unwrap_or(name);
+        }
+        if taken || busy(&root.join(&name)) {
+            continue;
+        }
+        if let Some(have) = saved_so_far(&part, files) {
+            if best.as_ref().is_none_or(|b| have > b.0) {
+                best = Some((have, name));
+            }
+        }
     }
 }
 
@@ -534,6 +686,10 @@ pub fn cancel(app: &AppHandle, key: &str) {
     }
 }
 
+fn is_active(j: &TbJob) -> bool {
+    matches!(j.status.as_str(), "starting" | "downloading" | "finishing")
+}
+
 /// Start saving a TorBox item to this PC. Returns once the download has started.
 pub async fn download(app: &AppHandle, item_key: &str) -> Result<(), String> {
     let (tag, id) = item_key.split_once(':').ok_or("Unknown download.")?;
@@ -542,10 +698,8 @@ pub async fn download(app: &AppHandle, item_key: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
     {
         let jobs = state.tb_jobs.lock().unwrap();
-        if let Some(j) = jobs.get(item_key) {
-            if matches!(j.status.as_str(), "starting" | "downloading" | "finishing") {
-                return Err("That's already downloading.".into());
-            }
+        if jobs.get(item_key).is_some_and(is_active) {
+            return Err("That's already downloading.".into());
         }
     }
     let key = api_key(app)?;
@@ -555,24 +709,38 @@ pub async fn download(app: &AppHandle, item_key: &str) -> Result<(), String> {
         return Err("TorBox hasn't finished getting this yet.".into());
     }
     let name = item["name"].as_str().unwrap_or("Download").to_string();
-    let folder_name = free_folder_name(&root, &safe_name(&name));
+    let files = item_files(&item);
+    if files.is_empty() {
+        return Err("TorBox lists no files for this download.".into());
+    }
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let folder_name = {
+        let mut jobs = state.tb_jobs.lock().unwrap();
+        if jobs.get(item_key).is_some_and(is_active) {
+            return Err("That's already downloading.".into());
+        }
+        let folder_name = pick_folder_name(&root, &safe_name(&name), &files, |dir| {
+            jobs.values()
+                .any(|j| is_active(j) && Path::new(&j.folder) == dir)
+        });
+        jobs.insert(
+            item_key.to_string(),
+            TbJob {
+                key: item_key.to_string(),
+                name: name.clone(),
+                folder: root.join(&folder_name).to_string_lossy().to_string(),
+                total: item["size"].as_u64().unwrap_or(0),
+                status: "starting".into(),
+                ..Default::default()
+            },
+        );
+        folder_name
+    };
     state
         .tb_cancel
         .lock()
         .unwrap()
         .insert(item_key.to_string(), cancel_flag.clone());
-    state.tb_jobs.lock().unwrap().insert(
-        item_key.to_string(),
-        TbJob {
-            key: item_key.to_string(),
-            name: name.clone(),
-            folder: root.join(&folder_name).to_string_lossy().to_string(),
-            total: item["size"].as_u64().unwrap_or(0),
-            status: "starting".into(),
-            ..Default::default()
-        },
-    );
     emit_jobs(app);
 
     let app = app.clone();
@@ -583,14 +751,15 @@ pub async fn download(app: &AppHandle, item_key: &str) -> Result<(), String> {
             &key,
             kind,
             id,
-            &item,
+            &name,
+            &files,
             &root,
             &folder_name,
             &item_key,
             &cancel_flag,
         )
         .await;
-        let tmp = root.join(format!(".{folder_name}.part"));
+        let tmp = part_dir(&root, &folder_name);
         match res {
             Ok(game_id) => update_job(&app, &item_key, |j| {
                 j.status = "done".into();
@@ -608,6 +777,7 @@ pub async fn download(app: &AppHandle, item_key: &str) -> Result<(), String> {
             Err(e) => update_job(&app, &item_key, |j| {
                 j.status = "error".into();
                 j.speed = 0.0;
+                j.note = None;
                 j.error = Some(e);
             }),
         }
@@ -627,33 +797,16 @@ async fn run(
     key: &str,
     kind: Kind,
     id: u64,
-    item: &Value,
+    item_name: &str,
+    files: &[(u64, PathBuf, u64)],
     root: &Path,
     folder_name: &str,
     job_key: &str,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, String> {
     let state = app.state::<AppState>();
-    let files: Vec<(u64, String, u64)> = item["files"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|f| {
-                    Some((
-                        f["id"].as_u64()?,
-                        f["name"].as_str().or(f["short_name"].as_str())?.to_string(),
-                        f["size"].as_u64().unwrap_or(0),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if files.is_empty() {
-        return Err("TorBox lists no files for this download.".into());
-    }
-    let rels = relative_paths(&files.iter().map(|f| f.1.clone()).collect::<Vec<_>>());
     let total: u64 = files.iter().map(|f| f.2).sum();
-    let tmp = root.join(format!(".{folder_name}.part"));
+    let tmp = part_dir(root, folder_name);
     std::fs::create_dir_all(&tmp)
         .map_err(|e| format!("Couldn't create the download folder: {e}"))?;
     update_job(app, job_key, |j| {
@@ -664,7 +817,8 @@ async fn run(
 
     let mut base_done = 0u64;
     let mut meter = Meter::new();
-    for ((file_id, _, size), rel) in files.iter().zip(rels.iter()) {
+    let mut conn = Conn::new(Duration::from_secs(3));
+    for (file_id, rel, size) in files {
         if !is_inside(rel, &tmp) {
             continue;
         }
@@ -674,23 +828,34 @@ async fn run(
                 .map_err(|e| format!("Couldn't create a folder: {e}"))?;
         }
         download_file(
-            app,
-            key,
-            kind,
-            id,
-            *file_id,
+            |http| async move { request_link(&http, key, kind, id, *file_id).await },
+            &mut conn,
             &dest,
             *size,
             cancel,
-            |current| {
-                let done = base_done + current;
-                if let Some(speed) = meter.tick(done) {
-                    update_job(app, job_key, |j| {
-                        j.done = done;
-                        j.speed = speed;
-                    });
-                    emit_jobs(app);
+            |step| {
+                match step {
+                    Step::From(at) => {
+                        meter.restart(base_done + at);
+                        update_job(app, job_key, |j| j.done = base_done + at);
+                    }
+                    Step::At(at) => {
+                        let done = base_done + at;
+                        let Some(speed) = meter.tick(done) else {
+                            return;
+                        };
+                        update_job(app, job_key, |j| {
+                            j.done = done;
+                            j.speed = speed;
+                            j.note = None;
+                        });
+                    }
+                    Step::Waiting(why) => update_job(app, job_key, |j| {
+                        j.speed = 0.0;
+                        j.note = Some(why.to_string());
+                    }),
                 }
+                emit_jobs(app);
             },
         )
         .await?;
@@ -702,6 +867,7 @@ async fn run(
         j.status = "finishing".into();
         j.done = total;
         j.speed = 0.0;
+        j.note = None;
     });
     emit_jobs(app);
     let final_dir = root.join(folder_name);
@@ -729,7 +895,7 @@ async fn run(
         .downloaded
         .push(TorboxDownloaded {
             key: job_key.to_string(),
-            name: item["name"].as_str().unwrap_or_default().to_string(),
+            name: item_name.to_string(),
             folder: final_dir.to_string_lossy().to_string(),
             at: now_ms(),
         });
@@ -758,37 +924,79 @@ async fn run(
     Ok(game.map(|(id, _)| id))
 }
 
-/// Download one file, resuming after interruptions. `progress` gets the bytes on disk so far.
-#[allow(clippy::too_many_arguments)]
-async fn download_file(
-    app: &AppHandle,
-    key: &str,
-    kind: Kind,
-    id: u64,
-    file_id: u64,
+/// The connection downloads share. It's replaced after every failure, because a dead one can
+/// otherwise keep being reused.
+struct Conn {
+    http: reqwest::Client,
+    /// Something has been downloaded, so the server is reachable from here.
+    worked: bool,
+    /// Wait after the first failure; it grows with each one that follows.
+    pause: Duration,
+}
+
+impl Conn {
+    fn new(pause: Duration) -> Self {
+        Self {
+            http: download_client(),
+            worked: false,
+            pause,
+        }
+    }
+}
+
+enum Step<'a> {
+    /// (Re)starting with this many bytes already saved.
+    From(u64),
+    At(u64),
+    /// Failed for this reason; trying again shortly.
+    Waiting(&'a str),
+}
+
+/// Runs `fut`, giving up on it (None) soon after `cancel` is set.
+async fn or_cancel<T>(cancel: &AtomicBool, fut: impl Future<Output = T>) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Ok(v) = tokio::time::timeout(Duration::from_millis(300), fut.as_mut()).await {
+            return Some(v);
+        }
+    }
+}
+
+/// Download one file, carrying on from what's already on disk. Only failures in a row count
+/// towards giving up, so a long download survives any number of short drops.
+async fn download_file<F: Future<Output = Result<String, Fail>>>(
+    link: impl Fn(reqwest::Client) -> F,
+    conn: &mut Conn,
     dest: &Path,
     size: u64,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(u64),
+    mut progress: impl FnMut(Step),
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let mut attempt = 0;
+    const SERVER: &str = "TorBox's download server";
+    let mut failures = 0;
     loop {
         let have = dest.metadata().map(|m| m.len()).unwrap_or(0);
+        progress(Step::From(have));
         if size > 0 && have >= size {
-            progress(size);
             return Ok(());
         }
-        let result: Result<(), String> = async {
+        let mut received = false;
+        let attempt = async {
             // Links expire, so ask for a fresh one each attempt
-            let url = request_link(&state.http, key, kind, id, file_id).await?;
-            let mut req = state.dl_http.get(&url);
+            let url = link(conn.http.clone()).await?;
+            let mut req = conn.http.get(&url);
             if have > 0 {
                 req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
             }
-            let mut res = req.send().await.map_err(net_err)?;
+            let mut res = req.send().await.map_err(|e| Fail::network(e, SERVER))?;
             if !res.status().is_success() {
-                return Err(format!("Download server replied {}", res.status()));
+                return Err(Fail::reply(format!(
+                    "TorBox's download server replied {}",
+                    res.status()
+                )));
             }
             let resumed = res.status().as_u16() == 206;
             let mut file = if resumed {
@@ -796,32 +1004,43 @@ async fn download_file(
             } else {
                 std::fs::File::create(dest)
             }
-            .map_err(|e| format!("Couldn't write {}: {e}", dest.display()))?;
+            .map_err(|e| Fail::stop(format!("Couldn't write {}: {e}", dest.display())))?;
             let mut current = if resumed { have } else { 0 };
-            progress(current);
-            while let Some(chunk) = res.chunk().await.map_err(net_err)? {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err("cancelled".into());
-                }
+            if !resumed && have > 0 {
+                progress(Step::From(0));
+            }
+            while let Some(chunk) = res.chunk().await.map_err(|e| Fail::network(e, SERVER))? {
                 file.write_all(&chunk)
-                    .map_err(|e| format!("Couldn't write to disk: {e}"))?;
+                    .map_err(|e| Fail::stop(format!("Couldn't write to disk: {e}")))?;
+                received = true;
                 current += chunk.len() as u64;
-                progress(current);
+                progress(Step::At(current));
             }
             Ok(())
+        };
+        let Some(result) = or_cancel(cancel, attempt).await else {
+            return Err("cancelled".into());
+        };
+        if received {
+            conn.worked = true;
+            failures = 0;
         }
-        .await;
-        match result {
-            Ok(()) => return Ok(()),
-            Err(e) if cancel.load(Ordering::SeqCst) => return Err(e),
-            Err(e) if e.starts_with("Couldn't write") => return Err(e),
-            Err(e) => {
-                attempt += 1;
-                if attempt >= 5 {
-                    return Err(e);
-                }
-                tokio::time::sleep(Duration::from_secs(3 * attempt)).await;
-            }
+        let Err(fail) = result else { return Ok(()) };
+        failures += 1;
+        // Nothing has ever come through: more likely blocked than a passing problem
+        let tries = if conn.worked {
+            fail.tries
+        } else {
+            fail.tries.min(6)
+        };
+        if failures >= tries {
+            return Err(fail.msg);
+        }
+        progress(Step::Waiting(&fail.msg));
+        conn.http = download_client();
+        let wait = conn.pause * failures.min(10);
+        if or_cancel(cancel, tokio::time::sleep(wait)).await.is_none() {
+            return Err("cancelled".into());
         }
     }
 }
@@ -840,6 +1059,12 @@ impl Meter {
             last_done: 0,
             speed: 0.0,
         }
+    }
+    /// Start measuring from here, so bytes that were already saved don't count as speed.
+    fn restart(&mut self, done: u64) {
+        self.last = Instant::now();
+        self.last_done = done;
+        self.speed = 0.0;
     }
     /// Returns the current speed when it's time for an update.
     fn tick(&mut self, done: u64) -> Option<f64> {
@@ -1023,5 +1248,150 @@ mod tests {
             rels.iter()
                 .all(|r| r.components().all(|c| matches!(c, Component::Normal(_))))
         );
+    }
+
+    /// Serves `data` over HTTP, cutting every connection after `per_conn` bytes. The first
+    /// `refuse` connections are closed without an answer.
+    fn flaky_server(data: Arc<Vec<u8>>, per_conn: usize, refuse: usize) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                if n < refuse {
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let len = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..len]).to_lowercase();
+                let from: usize = req
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|r| r.parse().ok())
+                    .unwrap_or(0);
+                let status = if from > 0 {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let left = data.len() - from;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {left}\r\n\r\n"
+                );
+                let _ = stream.write_all(&data[from..from + left.min(per_conn)]);
+            }
+        });
+        url
+    }
+
+    fn fetch(url: &str, dest: &Path, size: usize) -> (Result<(), String>, usize) {
+        let mut waits = 0;
+        let mut conn = Conn::new(Duration::from_millis(1));
+        let res = tauri::async_runtime::block_on(download_file(
+            |_| async { Ok(url.to_string()) },
+            &mut conn,
+            dest,
+            size as u64,
+            &AtomicBool::new(false),
+            |s| waits += matches!(s, Step::Waiting(_)) as usize,
+        ));
+        (res, waits)
+    }
+
+    #[test]
+    fn download_survives_many_drops() {
+        let dir = std::env::temp_dir().join(format!("gl-drops-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Arc<Vec<u8>> =
+            Arc::new((0..1_000_000u32).map(|i| (i * 31 % 251) as u8).collect());
+
+        // 40 drops, far more than are allowed in a row, after a few refused connections
+        let url = flaky_server(data.clone(), 25_000, 3);
+        let dest = dir.join("a.bin");
+        let (res, waits) = fetch(&url, &dest, data.len());
+        assert_eq!(res, Ok(()));
+        assert!(waits >= 40, "{waits}");
+        assert!(std::fs::read(&dest).unwrap() == *data);
+
+        // A server that never answers is given up on, with a reason
+        let url = flaky_server(data.clone(), 0, usize::MAX);
+        let (res, waits) = fetch(&url, &dir.join("b.bin"), data.len());
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("download server") && !err.contains("://"),
+            "{err}"
+        );
+        assert_eq!(waits, 5);
+
+        // A name that doesn't exist says so
+        let (res, _) = fetch("http://nowhere.invalid/x", &dir.join("c.bin"), 10);
+        let err = res.unwrap_err();
+        assert!(err.contains("can't find"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn picks_up_unfinished_downloads() {
+        let root = std::env::temp_dir().join(format!("gl-resume-{}", std::process::id()));
+        let files = vec![
+            (1, PathBuf::from("a.bin"), 10),
+            (2, PathBuf::from("data").join("b.bin"), 10),
+        ];
+        let put = |folder: &str, file: &str, len: usize| {
+            let p = root.join(folder).join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0; len]).unwrap();
+        };
+        let pick = |busy: bool| pick_folder_name(&root, "Game", &files, |_| busy);
+        assert_eq!(pick(false), "Game");
+        // The fuller of two attempts is carried on
+        put(".Game.part", "a.bin", 4);
+        put(".Game (2).part", "a.bin", 10);
+        put(".Game (2).part", "data/b.bin", 3);
+        assert_eq!(pick(false), "Game (2)");
+        // Not while another download is using it
+        assert_eq!(pick(true), "Game (3)");
+        // A different download with the same name is left alone
+        put(".Game (2).part", "other.bin", 1);
+        assert_eq!(pick(false), "Game");
+        put(".Game.part", "a.bin", 11);
+        assert_eq!(pick(false), "Game (3)");
+        // A finished folder with that name is never touched
+        put("Game (3)", "a.bin", 10);
+        assert_eq!(pick(false), "Game (4)");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Uses TorBox's public speed-test files, trusting only the bundled certificates.
+    #[test]
+    #[ignore = "needs internet"]
+    fn reaches_download_servers() {
+        tauri::async_runtime::block_on(async {
+            let v: Value = download_client()
+                .get(format!("{API}/speedtest?test_length=short"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let bundled_only = reqwest::Client::builder()
+                .tls_certs_only(download_certs())
+                .build()
+                .unwrap();
+            for s in v["data"].as_array().unwrap().iter().take(4) {
+                let url = s["url"].as_str().unwrap();
+                for (label, http) in [("normal", &download_client()), ("bundled", &bundled_only)] {
+                    let res = http.get(url).header("range", "bytes=0-999").send().await;
+                    match res {
+                        Ok(r) => println!("{} {label}: {}", s["region"], r.status()),
+                        Err(e) => println!("{} {label}: {}", s["region"], net_err(e, "it")),
+                    }
+                }
+            }
+        });
     }
 }

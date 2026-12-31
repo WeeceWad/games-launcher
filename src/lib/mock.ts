@@ -188,7 +188,7 @@ export const mockBackend: Backend = {
         library.games = library.games.filter((g) => g.id !== args.id);
         break;
       case "torbox_account":
-        result = { email: "player@example.com", subscribed: true, premiumUntil: "2027-03-01T00:00:00Z" };
+        result = { subscribed: true, premiumUntil: "2027-03-01T00:00:00Z" };
         break;
       case "torbox_list":
         result = [
@@ -206,8 +206,16 @@ export const mockBackend: Backend = {
         result = [];
         break;
       case "torbox_download": {
-        const job = { key: String(args.item), name: args.item === "web:1" ? "Free Game Demo" : "Open Source Racer 2.1", folder: "D:\\Games\\Racer", done: 0, total: 2e9, speed: 0, status: "downloading", error: null, gameId: null };
+        const job = { key: String(args.item), name: args.item === "web:1" ? "Free Game Demo" : "Open Source Racer 2.1", folder: "D:\\Games\\Racer", done: 0, total: 2e9, speed: 0, status: "downloading", error: null as string | null, note: null as string | null, gameId: null };
+        let ticks = 0;
         const tick = setInterval(() => {
+          // Act out a dropped connection part-way through
+          if (++ticks > 2 && ticks < 9) {
+            Object.assign(job, { speed: 0, note: "This PC can't find TorBox's download server. The network, a VPN or antivirus may be blocking it. (No such host is known. (os error 11001))" });
+            emit("torbox-jobs", [job]);
+            return;
+          }
+          job.note = null;
           job.done = Math.min(job.total, job.done + 3e8);
           job.speed = 120_000_000;
           if (job.done >= job.total) {

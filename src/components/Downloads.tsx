@@ -342,14 +342,15 @@ function Row({
     const eta = job.speed > 0 ? (job.total - job.done) / job.speed : 0;
     status = (
       <>
-        <div className="mt-1 text-[12px] text-emerald-300/90">
-          {job.status === "starting" ? "Starting…" : job.status === "finishing" ? "Adding to your library…" : `Saving to your PC · ${Math.floor(pct * 100)}% · ${formatBytes(job.speed)}/s ${formatEta(eta) ? `· ${formatEta(eta)}` : ""}`}
+        <div className={`mt-1 text-[12px] ${job.note ? "text-amber-300/90" : "text-emerald-300/90"}`}>
+          {job.note ? `Trying again · ${Math.floor(pct * 100)}% saved` : job.status === "starting" ? "Starting…" : job.status === "finishing" ? "Adding to your library…" : `Saving to your PC · ${Math.floor(pct * 100)}% · ${formatBytes(job.speed)}/s ${formatEta(eta) ? `· ${formatEta(eta)}` : ""}`}
         </div>
         <Bar value={pct} tone="local" />
+        {job.note && <div className="mt-1.5 text-[11.5px] leading-snug text-zinc-500">{job.note}</div>}
       </>
     );
   } else if (job?.status === "error") {
-    status = <div className="mt-1 line-clamp-2 text-[12px] text-red-300">{job.error}</div>;
+    status = <div className="mt-1 text-[12px] leading-snug text-red-300">{job.error}</div>;
   } else if (folder) {
     status = <div className="mt-1 text-[12px] text-zinc-400">{game ? "In your library" : "Saved to your PC. No game exe found yet: it may need extracting or installing."}</div>;
   } else if (!item.ready) {

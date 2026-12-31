@@ -1,5 +1,5 @@
 // Builds a signed release and publishes it on GitHub, which the in-app updater picks up.
-// Usage: npm run release -- [version] ["what changed"]   (version defaults to the next patch)
+// Usage: npm run release -- [version]   (version defaults to the next patch)
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,7 +19,6 @@ if (execSync("git status --porcelain").toString().trim() === "" && process.argv[
 const pkg = json("package.json");
 const [maj, min, pat] = pkg.version.split(".").map(Number);
 const version = process.argv[2] || `${maj}.${min}.${pat + 1}`;
-const notes = process.argv[3] || `Version ${version}`;
 
 pkg.version = version;
 save("package.json", pkg);
@@ -40,7 +39,6 @@ const setup = `GamesLauncher_${version}_x64-setup.exe`;
 fs.copyFileSync(built, path.join(out, setup));
 save(path.join(out, "latest.json"), {
   version,
-  notes,
   pub_date: new Date().toISOString(),
   platforms: {
     "windows-x86_64": {
@@ -54,5 +52,5 @@ run("git add -A");
 if (execSync("git status --porcelain").toString().trim()) run(`git commit -m "Release v${version}"`);
 run(`git tag v${version}`);
 run("git push --follow-tags origin HEAD");
-run(`gh release create v${version} "${path.join(out, setup)}" "${path.join(out, "latest.json")}" --repo ${REPO} --title "v${version}" --notes "${notes.replace(/"/g, "'")}"`);
+run(`gh release create v${version} "${path.join(out, setup)}" "${path.join(out, "latest.json")}" --repo ${REPO} --title "v${version}" --notes ""`);
 console.log(`\nReleased v${version}. Installed copies will offer the update on their next check.`);

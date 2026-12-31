@@ -98,7 +98,6 @@ export interface TbItem {
 }
 
 export interface TbAccount {
-  email: string;
   subscribed: boolean;
   premiumUntil?: string | null;
 }
@@ -113,6 +112,8 @@ export interface TbJob {
   speed: number;
   status: "starting" | "downloading" | "finishing" | "done" | "error" | "cancelled";
   error?: string | null;
+  /** Why it's waiting to try again, while the connection is down. */
+  note?: string | null;
   gameId?: string | null;
 }
 

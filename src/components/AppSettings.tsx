@@ -337,9 +337,11 @@ function TorboxTab() {
               <div className="truncate text-[12.5px] text-zinc-500">
                 {error ??
                   (account
-                    ? [account.email, account.subscribed && account.premiumUntil ? `Plan active until ${new Date(account.premiumUntil).toLocaleDateString()}` : account.subscribed ? "Subscribed" : "Free plan"]
-                        .filter(Boolean)
-                        .join(" · ")
+                    ? account.subscribed && account.premiumUntil
+                      ? `Plan active until ${new Date(account.premiumUntil).toLocaleDateString()}`
+                      : account.subscribed
+                        ? "Subscribed"
+                        : "Free plan"
                     : "")}
               </div>
             </div>
